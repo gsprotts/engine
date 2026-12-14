@@ -1,0 +1,39 @@
+name: Managed WireGuard routing checks
+
+on:
+  push:
+    branches: ['feat/managed-wireguard-routing']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: routing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022, macos-15]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99'
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      # The upstream tag has unrelated unformatted files. Check the two changed
+      # host modules without reformatting the rest of the upstream crate.
+      - name: Check changed host formatting
+        run: rustfmt --check --edition 2024 --config skip_children=true crates/host/src/message.rs crates/host/src/worker.rs
+      - name: Test engine host
+        run: cargo test --locked -p host
+      - name: Check engine and native host
+        run: cargo check --locked -p engine -p host
+      - name: Build engine
+        run: cargo build --locked --release -p engine

@@ -28,7 +28,10 @@ pub(crate) type Answer = SyncSender<Result<String, String>>;
 
 pub(crate) enum Input {
     Request(Request),
-    Event(Event),
+    Event {
+        generation: u64,
+        event: Event,
+    },
     Emit(Message),
     Hold {
         key: String,
@@ -38,16 +41,19 @@ pub(crate) enum Input {
     Release(String),
     /// The file an app's stream serves, picked on its own thread.
     Pick {
+        generation: u64,
         owner: Owner,
         selector: Option<String>,
     },
     /// A usenet release fetched and imported for a stream, on its own thread.
     Imported {
+        generation: u64,
         owner: Owner,
         result: Result<usenet::Imported, String>,
     },
     /// The file the page chose, found on its own thread.
     Chosen {
+        generation: u64,
         owner: Owner,
         result: Result<File, String>,
     },
@@ -65,6 +71,8 @@ pub(crate) fn spawn(
         profile,
         emit,
         settings: None,
+        generation: 0,
+        route_tasks: Vec::new(),
         server: None,
         running: None,
         usenet: None,
@@ -122,7 +130,10 @@ struct Open {
 }
 
 enum What {
-    Torrent { hash: InfoHash, stream: Arc<Stream> },
+    Torrent {
+        hash: InfoHash,
+        stream: Arc<Stream>,
+    },
     /// Importing until `release` is set, then waiting for the page to choose a file until
     /// `stream` serves it.
     Usenet {
@@ -146,6 +157,8 @@ struct Worker {
     emit: Box<dyn Fn(Message) + Send>,
     /// The app's, once it sends them.
     settings: Option<Settings>,
+    generation: u64,
+    route_tasks: Vec<JoinHandle<()>>,
     /// Serves both engines' streams to the player on loopback.
     server: Option<Server>,
     running: Option<Running>,
@@ -168,22 +181,39 @@ impl Worker {
             };
             match inputs.recv_timeout(wait) {
                 Ok(Input::Request(request)) => self.request(request),
-                Ok(Input::Event(event)) => self.event(event),
+                Ok(Input::Event { generation, event }) if generation == self.generation => {
+                    self.event(event)
+                }
                 Ok(Input::Emit(message)) => (self.emit)(message),
                 Ok(Input::Hold { key, held, answer }) => self.hold(Owner::App(key), held, answer),
                 Ok(Input::Release(key)) => self.close(&Owner::App(key)),
-                Ok(Input::Pick { owner, selector }) => match selector {
+                Ok(Input::Pick {
+                    generation,
+                    owner,
+                    selector,
+                }) if generation == self.generation => match selector {
                     Some(selector) => self.choose(owner, selector),
                     None => self.fail(&owner, "the release has no file to serve".into()),
                 },
-                Ok(Input::Imported { owner, result }) => self.imported(owner, result),
-                Ok(Input::Chosen { owner, result }) => match result {
+                Ok(Input::Imported {
+                    generation,
+                    owner,
+                    result,
+                }) if generation == self.generation => self.imported(owner, result),
+                Ok(Input::Chosen {
+                    generation,
+                    owner,
+                    result,
+                }) if generation == self.generation => match result {
                     Ok(file) => self.serve_usenet(owner, file),
                     Err(reason) => self.fail(&owner, reason),
                 },
                 Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return self.stop(),
                 Err(RecvTimeoutError::Timeout) => {}
+                // A completion from a retired route cannot reattach to a new stream.
+                Ok(_) => {}
             }
+            self.route_tasks.retain(|task| !task.is_finished());
             if Instant::now() >= stats_due {
                 stats_due = Instant::now() + STATS_EVERY;
                 self.send_stats();
@@ -242,8 +272,18 @@ impl Worker {
                     return;
                 }
                 let keeps_nothing = settings.cache == 0;
+                let previous = self.settings();
+                let route_changed = previous.vpn != settings.vpn
+                    || previous.managed_device != settings.managed_device;
                 self.settings = Some(settings);
-                if self.streams.is_empty() {
+                if route_changed {
+                    // A new VPN must not inherit a running engine on the previous route.
+                    let owners: Vec<_> = self.streams.keys().cloned().collect();
+                    for owner in owners {
+                        self.fail(&owner, "VPN settings changed; retry the stream".into());
+                    }
+                    self.stop();
+                } else if self.streams.is_empty() {
                     self.stop();
                     // What an earlier setting kept goes back to the device.
                     if keeps_nothing {
@@ -271,16 +311,32 @@ impl Worker {
                     .collect();
                 (self.emit)(Message::EngineNetworks { networks });
             }
-            Request::EngineProbe { request, url, headers } => {
+            Request::EngineProbe {
+                request,
+                url,
+                headers,
+            } => {
                 let to = self.inputs.clone();
-                let spawned = thread::Builder::new().name("url-probe".into()).spawn(move || {
-                    let probed = probe::probe(&url, &headers);
-                    let message = match probed {
-                        Ok((status, size)) => Message::EngineProbed { request, status: Some(status), size, error: None },
-                        Err(error) => Message::EngineProbed { request, status: None, size: None, error: Some(error) },
-                    };
-                    let _ = to.send(Input::Emit(message));
-                });
+                let spawned = thread::Builder::new()
+                    .name("url-probe".into())
+                    .spawn(move || {
+                        let probed = probe::probe(&url, &headers);
+                        let message = match probed {
+                            Ok((status, size)) => Message::EngineProbed {
+                                request,
+                                status: Some(status),
+                                size,
+                                error: None,
+                            },
+                            Err(error) => Message::EngineProbed {
+                                request,
+                                status: None,
+                                size: None,
+                                error: Some(error),
+                            },
+                        };
+                        let _ = to.send(Input::Emit(message));
+                    });
                 if let Err(e) = spawned {
                     log::warn!("url probe: {e}");
                 }
@@ -295,7 +351,9 @@ impl Worker {
     fn clear_caches(&self) {
         for dir in self.caches() {
             match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("disk cache not cleared: {e}"),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("disk cache not cleared: {e}")
+                }
                 _ => {}
             }
         }
@@ -313,8 +371,10 @@ impl Worker {
         let route = match &vpn {
             None => net::Route::direct(),
             Some(Vpn::Wireguard { config }) => {
-                let config = net::WireGuard::parse(config).map_err(|e| format!("the VPN's WireGuard file: {e}"))?;
-                net::Route::wireguard(config, None).map_err(|e| format!("the VPN didn't start: {e}"))?
+                let config = net::WireGuard::parse(config)
+                    .map_err(|e| format!("the VPN's WireGuard file: {e}"))?;
+                net::Route::wireguard(config, None)
+                    .map_err(|e| format!("the VPN didn't start: {e}"))?
             }
             Some(Vpn::Network { name }) => {
                 if !net::networks().iter().any(|(n, _)| n == name) {
@@ -329,6 +389,15 @@ impl Worker {
     }
 
     fn hold(&mut self, owner: Owner, held: Held, answer: Answer) {
+        let settings = self.settings();
+        if let Some(device) = held.managed_device.as_ref() {
+            if settings.managed_device.as_ref() != Some(device)
+                || !matches!(settings.vpn, Some(Vpn::Wireguard { .. }))
+            {
+                let _ = answer.send(Err("This download requires its original managed VPN".into()));
+                return;
+            }
+        }
         let options = StreamOptions {
             bitrate: None,
             verified_only: true,
@@ -356,12 +425,20 @@ impl Worker {
         let choose = self.streams.get(&owner).and_then(|o| o.choose.clone());
         let to = self.inputs.clone();
         let picking = owner.clone();
-        let spawned = thread::Builder::new().name("file-pick".into()).spawn(move || {
-            let selector = pick::pick(choose.as_deref(), &files);
-            let _ = to.send(Input::Pick { owner: picking, selector });
-        });
-        if let Err(e) = spawned {
-            self.fail(&owner, e.to_string());
+        let generation = self.generation;
+        let spawned = thread::Builder::new()
+            .name("file-pick".into())
+            .spawn(move || {
+                let selector = pick::pick(choose.as_deref(), &files);
+                let _ = to.send(Input::Pick {
+                    generation,
+                    owner: picking,
+                    selector,
+                });
+            });
+        match spawned {
+            Ok(task) => self.route_tasks.push(task),
+            Err(e) => self.fail(&owner, e.to_string()),
         }
     }
 
@@ -406,14 +483,22 @@ impl Worker {
     }
 
     /// Imports the release on a thread of its own; `imported` takes it from there.
-    fn open_usenet(&mut self, owner: Owner, source: UsenetSource, bitrate: Option<u64>) -> Result<(), String> {
+    fn open_usenet(
+        &mut self,
+        owner: Owner,
+        source: UsenetSource,
+        bitrate: Option<u64>,
+    ) -> Result<(), String> {
         self.close(&owner);
         let engine = self.usenet_engine(&source.servers)?;
         let route = self.way_out()?;
         self.streams.insert(
             owner.clone(),
             Open {
-                what: What::Usenet { release: None, stream: None },
+                what: What::Usenet {
+                    release: None,
+                    stream: None,
+                },
                 route: None,
                 readable: true,
                 ready: false,
@@ -424,7 +509,8 @@ impl Worker {
             },
         );
         let to = self.inputs.clone();
-        thread::Builder::new()
+        let generation = self.generation;
+        let task = thread::Builder::new()
             .name("usenet-import".into())
             .spawn(move || {
                 let result = usenet::import(
@@ -434,10 +520,15 @@ impl Worker {
                     source.filename.as_deref(),
                     source.user_agent.as_deref(),
                 );
-                let _ = to.send(Input::Imported { owner, result });
+                let _ = to.send(Input::Imported {
+                    generation,
+                    owner,
+                    result,
+                });
             })
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.route_tasks.push(task);
+        Ok(())
     }
 
     fn imported(&mut self, owner: Owner, result: Result<usenet::Imported, String>) {
@@ -491,16 +582,27 @@ impl Worker {
             return;
         }
         let release = match self.streams.get(&owner).map(|o| &o.what) {
-            Some(What::Usenet { release: Some((release, listing)), .. }) => (release.clone(), listing.clone()),
+            Some(What::Usenet {
+                release: Some((release, listing)),
+                ..
+            }) => (release.clone(), listing.clone()),
             _ => return,
         };
         let to = self.inputs.clone();
-        let spawned = thread::Builder::new().name("usenet-choose".into()).spawn(move || {
-            let result = usenet::choose(&release.0, &release.1, &selector);
-            let _ = to.send(Input::Chosen { owner, result });
-        });
-        if let Err(e) = spawned {
-            log::warn!("usenet file not chosen: {e}");
+        let generation = self.generation;
+        let spawned = thread::Builder::new()
+            .name("usenet-choose".into())
+            .spawn(move || {
+                let result = usenet::choose(&release.0, &release.1, &selector);
+                let _ = to.send(Input::Chosen {
+                    generation,
+                    owner,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(task) => self.route_tasks.push(task),
+            Err(e) => log::warn!("usenet file not chosen: {e}"),
         }
     }
 
@@ -509,8 +611,17 @@ impl Worker {
         if let Err(reason) = self.server() {
             return self.fail(&owner, reason);
         }
-        let (Some(server), Some(open)) = (self.server.as_ref(), self.streams.get_mut(&owner)) else { return };
-        let What::Usenet { release: Some((release, _)), stream: served } = &mut open.what else { return };
+        let (Some(server), Some(open)) = (self.server.as_ref(), self.streams.get_mut(&owner))
+        else {
+            return;
+        };
+        let What::Usenet {
+            release: Some((release, _)),
+            stream: served,
+        } = &mut open.what
+        else {
+            return;
+        };
         let mut stream = release.stream(file.name.clone(), file.layout, file.checks);
         if file.matroska {
             stream.fill_matroska();
@@ -533,7 +644,9 @@ impl Worker {
 
     fn fail(&mut self, owner: &Owner, reason: String) {
         log::info!("stream failed: {reason}");
-        let Some(mut open) = self.streams.remove(owner) else { return };
+        let Some(mut open) = self.streams.remove(owner) else {
+            return;
+        };
         if let Some(answer) = open.answer.take() {
             let _ = answer.send(Err(reason.clone()));
         }
@@ -574,7 +687,8 @@ impl Worker {
 
     fn server(&mut self) -> Result<&Server, String> {
         if self.server.is_none() {
-            let server = Server::bind(SocketAddr::from(([127, 0, 0, 1], 0))).map_err(|e| e.to_string())?;
+            let server =
+                Server::bind(SocketAddr::from(([127, 0, 0, 1], 0))).map_err(|e| e.to_string())?;
             self.server = Some(server);
         }
         Ok(self.server.as_ref().expect("bound"))
@@ -586,10 +700,15 @@ impl Worker {
         let Some(open) = self.streams.remove(owner) else {
             return;
         };
-        let Some((hash, _)) = open.torrent() else { return };
+        let Some((hash, _)) = open.torrent() else {
+            return;
+        };
         let ready = open.ready;
         drop(open);
-        let shared = self.streams.values().any(|o| o.torrent().is_some_and(|(h, _)| h == hash));
+        let shared = self
+            .streams
+            .values()
+            .any(|o| o.torrent().is_some_and(|(h, _)| h == hash));
         if let (false, false, Some(running)) = (ready, shared, &self.running) {
             let _ = running.engine.remove(hash);
         }
@@ -613,7 +732,9 @@ impl Worker {
             return;
         };
         let page = owner.page();
-        let Some((hash, torrent)) = open.torrent() else { return };
+        let Some((hash, torrent)) = open.torrent() else {
+            return;
+        };
         let torrent = torrent.clone();
         match event {
             Event::StreamReady { name, .. } => {
@@ -687,7 +808,9 @@ impl Worker {
             let Owner::Page(id) = owner else { continue };
             let stats = match &open.what {
                 What::Torrent { stream: s, .. } => stream::Source::stats(&**s),
-                What::Usenet { stream: Some(s), .. } => stream::Source::stats(&**s),
+                What::Usenet {
+                    stream: Some(s), ..
+                } => stream::Source::stats(&**s),
                 What::Usenet { stream: None, .. } => Some(importing(open.bitrate)),
             };
             if let Some(stats) = stats {
@@ -732,8 +855,9 @@ impl Worker {
                     .collect();
                 let _ = to.send(Input::Emit(Message::TorrentScraped { request, torrents }));
             });
-        if let Err(e) = spawned {
-            log::warn!("torrent scrape: {e}");
+        match spawned {
+            Ok(task) => self.route_tasks.push(task),
+            Err(e) => log::warn!("torrent scrape: {e}"),
         }
     }
 
@@ -759,11 +883,12 @@ impl Worker {
         };
         self.server()?;
         let engine = Arc::new(Engine::start_with(config, options).map_err(|e| e.to_string())?);
+        let generation = self.generation;
         let events = thread::Builder::new()
             .name("torrent-events".into())
             .spawn({
                 let (engine, to) = (Arc::downgrade(&engine), self.inputs.clone());
-                move || forward_events(engine, to)
+                move || forward_events(engine, to, generation)
             })
             .map_err(|e| e.to_string())?;
         log::info!("torrent engine started");
@@ -783,8 +908,13 @@ impl Worker {
     /// Returns once the engines have let go of their state folders, so the next can take
     /// them.
     fn stop(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.streams.clear();
         self.server = None;
+        // Drain outstanding route users before opening another engine.
+        for task in self.route_tasks.drain(..) {
+            let _ = task.join();
+        }
         if self.usenet.take().is_some() {
             log::info!("usenet engine stopped");
         }
@@ -798,13 +928,13 @@ impl Worker {
     }
 }
 
-fn forward_events(engine: Weak<Engine>, to: Sender<Input>) {
+fn forward_events(engine: Weak<Engine>, to: Sender<Input>, generation: u64) {
     while let Some(engine) = engine.upgrade() {
         let event = engine.events().recv_timeout(Duration::from_secs(1));
         drop(engine);
         match event {
             Ok(event) => {
-                if to.send(Input::Event(event)).is_err() {
+                if to.send(Input::Event { generation, event }).is_err() {
                     return;
                 }
             }
@@ -831,6 +961,7 @@ fn defaults(profile: Profile) -> Settings {
         usenet: true,
         vpn: None,
         client_version: None,
+        managed_device: None,
     }
 }
 
@@ -871,4 +1002,100 @@ fn size_of(dir: &Path) -> u64 {
             _ => entry.metadata().map_or(0, |m| m.len()),
         })
         .sum()
+}
+
+#[cfg(test)]
+mod managed_route_tests {
+    use super::*;
+    #[test]
+    fn invalid_route_replaces_previous_direct_route() {
+        let (inputs, _) = std::sync::mpsc::channel();
+        let mut worker = Worker {
+            dir: PathBuf::new(),
+            profile: Profile::Desktop,
+            emit: Box::new(|_| {}),
+            settings: None,
+            generation: 0,
+            route_tasks: Vec::new(),
+            server: None,
+            running: None,
+            usenet: None,
+            way_out: None,
+            streams: HashMap::new(),
+            idle_since: None,
+            inputs,
+        };
+        assert!(worker.way_out().unwrap().is_direct());
+        let mut settings = defaults(Profile::Desktop);
+        settings.vpn = Some(Vpn::Wireguard {
+            config: "[Interface]".into(),
+        });
+        worker.request(Request::EngineSettings(settings));
+        assert!(worker.way_out().is_err());
+        assert_eq!(worker.generation, 1);
+    }
+    #[test]
+    fn managed_download_cannot_use_another_route() {
+        let (inputs, _) = std::sync::mpsc::channel();
+        let mut worker = Worker {
+            dir: PathBuf::new(),
+            profile: Profile::Desktop,
+            emit: Box::new(|_| {}),
+            settings: None,
+            generation: 0,
+            route_tasks: Vec::new(),
+            server: None,
+            running: None,
+            usenet: None,
+            way_out: None,
+            streams: HashMap::new(),
+            idle_since: None,
+            inputs,
+        };
+        let (answer, result) = std::sync::mpsc::sync_channel(1);
+        let held = Held {
+            managed_device: Some("original-device".into()),
+            ..Held::default()
+        };
+        worker.hold(Owner::App("download".into()), held, answer);
+        assert_eq!(
+            result.recv().unwrap(),
+            Err("This download requires its original managed VPN".into())
+        );
+        assert!(worker.way_out.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the WireGuard integration network namespace"]
+    fn wireguard_egress() {
+        let config = std::env::var("WG_TEST_CONFIG").unwrap();
+        let url = std::env::var("WG_TEST_URL").unwrap();
+        let expected = std::env::var("WG_TEST_EXPECT").unwrap();
+        let direct = net::Route::direct().http("test".into(), Duration::from_secs(5));
+        let body = direct
+            .get(&url)
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        assert_eq!(body, "192.0.2.2");
+        let result = net::WireGuard::parse(&config)
+            .ok()
+            .and_then(|config| net::Route::wireguard(config, None).ok())
+            .and_then(|route| {
+                let agent = route.http("test".into(), Duration::from_secs(8));
+                agent
+                    .get(&url)
+                    .call()
+                    .ok()
+                    .and_then(|mut response| response.body_mut().read_to_string().ok())
+            });
+        if expected == "connected" {
+            assert_eq!(result.as_deref(), Some("10.70.0.2"));
+        } else {
+            assert_eq!(expected, "blocked");
+            assert!(result.is_none(), "VPN must not fall back to direct traffic");
+        }
+    }
 }
