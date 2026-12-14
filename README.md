@@ -170,15 +170,15 @@ host.send_json(r#"{"type":"stream-open","id":"1","torrent":{"infoHash":"..."}}"#
 | `stream-close`: `id`, or none for every stream | |
 | `stream-stats`: `id` and `on` | `stream-stats` twice a second while on |
 | `torrent-scrape`: `request` and `torrents` | `torrent-scraped` with `seeders`, `leechers` and `last` by hash |
-| `engine-settings`: `upload`, `cache`, `incoming`, `torrent`, `usenet`, `vpn` and `clientVersion` (the app's version, which trackers and peers are told) | Nothing; each engine takes them up when it next starts |
+| `engine-settings`: `upload`, `cache`, `incoming`, `torrent`, `usenet`, `vpn`, `managedDevice` and `clientVersion` (the app's version, which trackers and peers are told) | Nothing; route changes stop active streams and retire the previous engines before using the next route; other settings take effect when the engine restarts |
 | `engine-cache`, with `clear` to empty it while no stream is open | `engine-cache` with `used` and `limit` |
 | `engine-networks` | `engine-networks`: the network adapters a VPN's traffic can be kept on |
 | `engine-probe`: `request`, `url` and `headers` | `engine-probed` with the `status` and `size` once the first byte comes, or an `error` |
 | | `stream-problem` (`noPeers`, `noMetadata` or `unavailable`; it keeps trying), `stream-failed` with a `reason`, `stream-corrupt` (bytes already read were wrong, so the player should load again) |
 
-A `vpn` is `{"kind": "wireguard", "config"}` with a `.conf`'s text, or `{"kind": "network", "name"}` for an adapter.
+A `vpn` is `{"kind": "wireguard", "config"}` with a `.conf`'s text, or `{"kind": "network", "name"}` for an adapter. An optional `managedDevice` identifies the device's provisioned WireGuard peer. A route change closes active streams and waits for outstanding route operations to finish; stale asynchronous stream completions are discarded. Previously authorised operations can finish during that drain, so this is not an instantaneous system-wide packet filter. An invalid WireGuard configuration prevents new engine connections rather than falling back to a direct route.
 
-The apps' own consumers, such as downloads, call `Host::hold` with a torrent or usenet release instead. It answers with a loopback address that serves only verified bytes and stays open until `release`, whatever the page sends. When the release holds several files and names none, the host posts the list to the hold's `choose` address as `{"Files": [{"Name", "Size"}]}` and plays the `Index` it answers with, or the largest file without one.
+The apps' own consumers, such as downloads, call `Host::hold` with a torrent or usenet release instead. It answers with a loopback address that serves only verified bytes and stays open until `release`, whatever the page sends. When the release holds several files and names none, the host posts the list to the hold's `choose` address as `{"Files": [{"Name", "Size"}]}` and plays the `Index` it answers with, or the largest file without one. A hold can also carry `managedDevice`; the host rejects it unless the current WireGuard settings carry the same identifier. Persist it with the download so a different account's route cannot resume it.
 
 ## How torrents stream
 
